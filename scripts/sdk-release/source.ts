@@ -4,7 +4,7 @@ import semver from 'semver';
 import { PositiveInt, RunId, SDK_RELEASE_REPOSITORY, Sha } from './github';
 import { CHANNELS } from './channel';
 import { PYTHON_RELEASE_MARKER, type Language } from './lanes';
-import { SdkReleasePlan } from './plan';
+import { RequestedReleasePlan, type SdkReleasePlan } from './plan';
 import { PROJECT_VERSION, RUNTIME_VERSION, SETUP_VERSION } from './python-metadata';
 import { ensure, fail, fromPromise } from './runtime';
 
@@ -13,12 +13,12 @@ export const ReleaseBatch = Schema.Struct({
   id: RunId,
   /** The protected `next` commit the release is planned from. */
   inputBase: Sha,
-  /** The member who requested this release; they may not approve it. */
+  /** The member who requested this release; they may approve it only as a repository admin. */
   requestedBy: Schema.String,
   /** The issue that tracks this release. */
   issue: PositiveInt,
   date: Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/)),
-  plan: SdkReleasePlan,
+  plan: RequestedReleasePlan,
 });
 export type ReleaseBatch = typeof ReleaseBatch.Type;
 export const BATCH_PATH = '.github/sdk-release-plan.json';

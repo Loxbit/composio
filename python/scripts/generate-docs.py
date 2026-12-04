@@ -14,10 +14,9 @@ import json
 import re
 import shutil
 import textwrap
+import typing as t
 from pathlib import Path
 from typing import Any
-
-import typing as t
 
 if t.TYPE_CHECKING:
     import griffe as griffe_t
@@ -81,6 +80,16 @@ EXPECTED_CLASSES = {
 # appear in the public SDK reference.
 ADDITIONAL_CLASSES = {
     "ToolRouterSession": "core.models.tool_router_session",
+    "AsyncToolRouterSession": "core.models._async_sessions",
+    "AsyncToolRouterSessionExperimental": "core.models._async_sessions",
+    "AsyncToolRouterSessionFilesMount": "core.models._async_resources.tool_router_session_files",
+    "AsyncRemoteFile": "core.models._async_resources.files",
+    "AsyncTriggerSubscription": "core.models._async_resources.subscription",
+    "AsyncConnectionRequest": "core.models._async_resources.connected_accounts",
+    "AsyncWebhookSubscriptions": "core.models._async_resources.webhooks",
+    "AsyncWebhookEndpoints": "core.models._async_resources.webhooks",
+    "AsyncCustomToolkits": "core.models._async_resources.experimental",
+    "AsyncExperimentalUsage": "core.models._async_resources.experimental",
 }
 
 # Modules to search for classes
@@ -262,7 +271,7 @@ def parse_docstring(docstring: str | None) -> dict[str, Any]:
     description_lines = []
     params: dict[str, str] = {}
     returns = None
-    examples: list[str] = []
+    examples: list[dict[str, str]] = []
     raises: list[dict[str, str]] = []
     deprecated_lines: list[str] = []
 
@@ -354,17 +363,42 @@ def parse_docstring(docstring: str | None) -> dict[str, Any]:
     }
 
 
-def normalize_example(example: str) -> str:
-    """Normalize a docstring example before wrapping it in an MDX code fence."""
-    normalized = textwrap.dedent(example).strip()
-    lines = normalized.splitlines()
+def normalize_example(example: str) -> dict[str, str]:
+    """Read a bare example or one authored Python fence."""
+    code = textwrap.dedent(example).strip()
+    if not code:
+        raise ValueError("Empty Python reference example")
 
-    if len(lines) >= 2 and lines[0].strip().startswith("```"):
-        closing_index = len(lines) - 1
-        if lines[closing_index].strip() == "```":
-            normalized = "\n".join(lines[1:closing_index]).strip()
-
-    return normalized
+    lines = code.splitlines()
+    markers = [
+        i for i, line in enumerate(lines) if re.match(r"\s*(?:`{3,}|~{3,})", line)
+    ]
+    meta = ""
+    if markers:
+        opening = re.fullmatch(r"(`{3,}|~{3,})(?:python|py)(?:\s+(.*))?", lines[0])
+        if opening is None or markers != [0, len(lines) - 1]:
+            raise ValueError(
+                "Use a single closed Python fence in each reference example"
+            )
+        marker = opening[1]
+        closing = lines[-1].strip()
+        if len(closing) < len(marker) or set(closing) != {marker[0]}:
+            raise ValueError("Unclosed Python reference example fence")
+        meta = (opening[2] or "").strip()
+        if meta == "signature":
+            raise ValueError(
+                "The signature option is reserved for generated signatures"
+            )
+        if meta:
+            opt_out = re.fullmatch(r'nocheck="([^"]*)"', meta)
+            if opt_out is None or not opt_out[1].strip():
+                raise ValueError(
+                    'Python reference examples require nocheck="<reason>" to opt out'
+                )
+        code = "\n".join(lines[1:-1]).strip()
+        if not code:
+            raise ValueError("Empty Python reference example")
+    return {"code": code, "meta": meta}
 
 
 def extract_class_info(
@@ -384,8 +418,14 @@ def extract_class_info(
         "methods": [],
     }
 
+    members = dict(cls.members)
+    # Local session registration is shared by both session classes. Publish
+    # its methods under each public owner while keeping internal bases private.
+    for base in cls.resolved_bases:
+        if base.name == "_LocalSessionTools":
+            members = {**base.members, **members}
     # Extract properties/attributes
-    for name, member in cls.members.items():
+    for name, member in members.items():
         if name.startswith("_"):
             continue
         if isinstance(member, griffe_module.Attribute):
@@ -401,7 +441,7 @@ def extract_class_info(
             )
 
     # Extract methods
-    for name, member in cls.members.items():
+    for name, member in members.items():
         if name.startswith("_"):
             continue
         if isinstance(member, griffe_module.Function):
@@ -432,6 +472,7 @@ def extract_class_info(
                 {
                     "name": name,
                     "source_link": get_source_link(member),
+                    "is_async": "async" in member.labels,
                     "description": method_doc["description"],
                     "parameters": params,
                     "return_type": format_type(member.returns),
@@ -516,9 +557,7 @@ def generate_class_mdx(
                 prop_name = prop["name"]
                 if prop_name in prop_to_class:
                     class_name = prop_to_class[prop_name]
-                    link = (
-                        f"/reference/sdk-reference/python/{to_kebab_case(class_name)}"
-                    )
+                    link = f"/reference/sdk-reference/python/{slug_for(class_name)}"
                     property_rows.append(
                         {
                             "name": f"[`{prop_name}`]({link})",
@@ -570,11 +609,12 @@ def generate_class_mdx(
             # Signature
             params_str = format_method_parameters(method["parameters"])
             ret_type = method["return_type"] if method["return_type"] != "Any" else ""
-            sig = f"def {method['name']}({params_str})"
+            prefix = "async def" if method.get("is_async") else "def"
+            sig = f"{prefix} {method['name']}({params_str})"
             if ret_type:
                 sig += f" -> {ret_type}"
 
-            lines.append("```python")
+            lines.append("```python signature")
             lines.append(sig)
             lines.append("```")
             lines.append("")
@@ -631,8 +671,9 @@ def generate_class_mdx(
                 lines.append("**Example**")
                 lines.append("")
                 for ex in method["examples"]:
-                    lines.append("```python")
-                    lines.append(ex)
+                    meta = f" {ex['meta']}" if ex["meta"] else ""
+                    lines.append(f"```python{meta}")
+                    lines.append(ex["code"])
                     lines.append("```")
                 lines.append("")
 
@@ -679,7 +720,7 @@ def generate_index_mdx(classes: list[dict], decorators: list[dict]) -> str:
                 f"{p['name']}: {p['type']}" + (" = ..." if p["optional"] else "")
                 for p in d["parameters"]
             )
-            dec_lines.append("```python")
+            dec_lines.append("```python signature")
             dec_lines.append(f"@{d['name']}({params})")
             dec_lines.append("def my_modifier(...):")
             dec_lines.append("    ...")
@@ -708,19 +749,43 @@ Complete API reference for the `composio` Python package.
 
 ## Quick Start
 
+### Async Python
+
+```python
+import asyncio
+from composio import AsyncComposio
+
+
+async def main():
+    async with AsyncComposio() as composio:
+        session = await composio.create(user_id="user-123")
+        tools = await session.tools()
+        print(len(tools))
+        result = await composio.tools.execute(
+            "GITHUB_LIST_STARGAZERS",
+            arguments={{"owner": "ComposioHQ", "repo": "composio"}},
+            user_id="user-123",
+            version="20250909_00",
+        )
+
+
+asyncio.run(main())
+```
+
+### Sync Python
+
 ```python
 from composio import Composio
 
-composio = Composio(api_key="your-api-key")
-
-# Get tools for a user
-tools = composio.tools.get("user-123", toolkits=["github"])
-
-# Execute a tool
+composio = Composio()
+session = composio.create(user_id="user-123")
+tools = session.tools()
+print(len(tools))
 result = composio.tools.execute(
-    "GITHUB_GET_REPOS",
-    arguments={{"owner": "composio"}},
-    user_id="user-123"
+    "GITHUB_LIST_STARGAZERS",
+    arguments={{"owner": "ComposioHQ", "repo": "composio"}},
+    user_id="user-123",
+    version="20250909_00",
 )
 ```
 
@@ -798,6 +863,53 @@ def main():
         except (KeyError, AttributeError):
             continue
 
+    # The async facade imports its public resource classes. Resolve those
+    # first-party aliases so documentation follows the types actually shipped.
+    async_module = package.members["async_sdk"]
+    async_props = {
+        "AsyncTools": "tools",
+        "AsyncToolkits": "toolkits",
+        "AsyncToolRouter": "sessions",
+        "AsyncConnectedAccounts": "connected_accounts",
+        "AsyncAuthConfigs": "auth_configs",
+        "AsyncTriggers": "triggers",
+        "AsyncMCP": "mcp",
+        "AsyncWebhooks": "webhooks",
+        "AsyncLogs": "logs",
+        "AsyncKeyring": "keyring",
+        "AsyncExperimentalAPI": "experimental",
+    }
+    classes_to_doc["AsyncComposio"] = {
+        "cls": async_module.members["AsyncComposio"],
+        "access": None,
+    }
+    for name, prop in async_props.items():
+        classes_to_doc[name] = {
+            "cls": async_module.members[name].final_target,
+            "access": f"composio.{prop}",
+        }
+    property_links = {
+        "Composio": prop_to_class,
+        "AsyncComposio": {
+            **{prop: name for name, prop in async_props.items()},
+            "custom_toolkits": "AsyncCustomToolkits",
+        },
+        "AsyncWebhooks": {
+            "endpoints": "AsyncWebhookEndpoints",
+            "subscriptions": "AsyncWebhookSubscriptions",
+        },
+        "AsyncExperimentalAPI": {
+            "custom_toolkits": "AsyncCustomToolkits",
+            "usage": "AsyncExperimentalUsage",
+        },
+        "AsyncToolRouterSession": {
+            "experimental": "AsyncToolRouterSessionExperimental"
+        },
+        "AsyncToolRouterSessionExperimental": {
+            "files": "AsyncToolRouterSessionFilesMount"
+        },
+    }
+
     # Generate docs for each class
     documented_classes = []
 
@@ -805,13 +917,9 @@ def main():
         cls = config["cls"]
         print(f"  Processing {class_name}...")
 
-        info = extract_class_info(cls, class_name, {"access": config["access"]})
+        info = extract_class_info(cls, class_name, {"access": config["access"]})  # ty: ignore[invalid-argument-type]
 
-        # Only Composio gets prop_to_class for linking
-        if class_name == "Composio":
-            mdx = generate_class_mdx(info, prop_to_class)
-        else:
-            mdx = generate_class_mdx(info, None)
+        mdx = generate_class_mdx(info, property_links.get(class_name))
 
         file_path = OUTPUT_DIR / f"{slug_for(class_name)}.mdx"
         file_path.write_text(mdx)
@@ -874,7 +982,7 @@ def main():
 
     print(f"\nDone! Generated {len(documented_classes)} class docs + index")
     print(f"  Classes: {', '.join(c['name'] for c in documented_classes)}")
-    print(f"  Decorators: {', '.join(d['name'] for d in decorators)}")
+    print(f"  Decorators: {', '.join(d['name'] for d in decorators)}")  # ty: ignore[no-matching-overload]
 
 
 if __name__ == "__main__":
